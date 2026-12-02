@@ -134,7 +134,11 @@ models:
   forked subprocess". If you drive a pipeline from your own script, put the
   entry point under `if __name__ == "__main__":` so spawned processes can
   import it safely.
-- Requests are sent one item at a time, as with the other backends.
+- **Parallelism:** `n_parallel` works with this backend. `vllm.LLM` is not
+  thread-safe, so worker threads never call it directly: requests go to one
+  dispatcher thread per engine, which issues all pending requests as a single
+  batched `LLM.chat()` call. Set `n_parallel` to the number of requests you want
+  in flight (e.g. 32) for much higher throughput than the default of 1.
 
 For running on a cluster (environment setup, job script, time limits, offline
 nodes), see [slurm.md](slurm.md).

@@ -1,5 +1,7 @@
 import json
 import os
+import queue
+import threading
 import time
 import httpx
 from pathlib import Path
@@ -65,11 +67,16 @@ class BaseLLM:
         self._token = token
         self._model_id = model_id
         self._ready: bool = False
+        self._init_lock = threading.Lock()
 
     def _lazy_init(self) -> None:
+        # Pipelines may call generate() from n_parallel worker threads; without the lock every
+        # thread that arrives before the first call finishes would run _do_init() itself.
         if not self._ready:
-            self._do_init()
-            self._ready = True
+            with self._init_lock:
+                if not self._ready:
+                    self._do_init()
+                    self._ready = True
 
     def _do_init(self) -> None:
         raise NotImplementedError
@@ -125,6 +132,57 @@ class OpenAILLM(BaseLLM):
         return content
 
 
+class _VLLMBatcher:
+    """Funnels requests from many worker threads into batched ``LLM.chat()`` calls.
+
+    ``vllm.LLM`` is not thread-safe, so exactly one dispatcher thread ever touches the engine.
+    Worker threads (``n_parallel``) block in ``submit()``; the dispatcher gathers whatever is
+    pending (up to ``max_batch``) and issues it as one call, which is also what lets vLLM batch
+    the decoding instead of serving requests one by one.
+    """
+
+    def __init__(self, llm, max_batch: int = 64, wait_s: float = 0.01):
+        self._llm = llm
+        self._max_batch = max_batch
+        self._wait_s = wait_s
+        self._queue: queue.Queue = queue.Queue()
+        threading.Thread(target=self._run, name="vllm-batcher", daemon=True).start()
+
+    def submit(self, messages: list[dict], params, chat_template_kwargs: dict | None):
+        done, slot = threading.Event(), {}
+        self._queue.put((messages, params, chat_template_kwargs, done, slot))
+        done.wait()
+        if "error" in slot:
+            raise slot["error"]
+        return slot["output"]
+
+    def _run(self) -> None:
+        while True:
+            batch = [self._queue.get()]
+            try:
+                while len(batch) < self._max_batch:
+                    batch.append(self._queue.get(timeout=self._wait_s))
+            except queue.Empty:
+                pass
+            # chat_template_kwargs apply to a whole LLM.chat() call, so batch only identical ones.
+            groups: dict[str, list] = {}
+            for item in batch:
+                groups.setdefault(json.dumps(item[2], sort_keys=True, default=str), []).append(item)
+            for items in groups.values():
+                try:
+                    outputs = self._llm.chat(
+                        [i[0] for i in items], [i[1] for i in items],
+                        use_tqdm=False, chat_template_kwargs=items[0][2],
+                    )
+                    for item, output in zip(items, outputs):
+                        item[4]["output"] = output
+                except Exception as e:  # fail this group's requests, keep the dispatcher alive
+                    for item in items:
+                        item[4]["error"] = e
+                for item in items:
+                    item[3].set()
+
+
 class VLLMLocalLLM(BaseLLM):
     """Run a model in-process with vLLM's offline engine (``vllm.LLM``); no server needed.
 
@@ -134,6 +192,9 @@ class VLLMLocalLLM(BaseLLM):
     ``generation_kwargs`` go to ``vllm.SamplingParams(...)`` (e.g. ``temperature``,
     ``max_tokens``), except ``chat_template_kwargs``, which goes to ``LLM.chat()``.
     Requires vLLM installed in the same Python environment as agentflow.
+
+    Safe to call from ``n_parallel`` worker threads: requests are queued to one dispatcher
+    thread per engine and issued to vLLM as batches (see ``_VLLMBatcher``).
     """
 
     _RESERVED_SAMPLING = {"structured_outputs", "guided_decoding"}
@@ -141,6 +202,8 @@ class VLLMLocalLLM(BaseLLM):
     # process (notebooks, sweeps), or several config entries for the same model with different
     # generation_kwargs, reuse the loaded weights instead of loading a second copy onto the GPU.
     _engines: dict[str, object] = {}
+    _batchers: dict[str, _VLLMBatcher] = {}
+    _engines_lock = threading.Lock()  # instances sharing an engine may initialize concurrently
 
     def __init__(
         self,
@@ -172,9 +235,12 @@ class VLLMLocalLLM(BaseLLM):
                 "(e.g. `pip install -e .` inside your vLLM env)"
             ) from e
         key = json.dumps([self._model_id, self._engine_args], sort_keys=True, default=str)
-        if key not in VLLMLocalLLM._engines:
-            VLLMLocalLLM._engines[key] = LLM(model=self._model_id, **self._engine_args)
+        with VLLMLocalLLM._engines_lock:
+            if key not in VLLMLocalLLM._engines:
+                VLLMLocalLLM._engines[key] = LLM(model=self._model_id, **self._engine_args)
+                VLLMLocalLLM._batchers[key] = _VLLMBatcher(VLLMLocalLLM._engines[key])
         self._llm = VLLMLocalLLM._engines[key]
+        self._batcher = VLLMLocalLLM._batchers[key]
 
     @staticmethod
     def _sampling_params(options: dict, output_type: type[BaseModel] | None):
@@ -204,8 +270,7 @@ class VLLMLocalLLM(BaseLLM):
         options = deepcopy(self._generation_kwargs)
         chat_template_kwargs = options.pop("chat_template_kwargs", None)
         params = self._sampling_params(options, output_type)
-        outputs = self._llm.chat(messages, params, use_tqdm=False, chat_template_kwargs=chat_template_kwargs)
-        completion = outputs[0].outputs[0]
+        completion = self._batcher.submit(messages, params, chat_template_kwargs).outputs[0]
         content = completion.text
         if completion.finish_reason == "length":
             print(f"WARNING: hit max_tokens ({params.max_tokens}); output is truncated", file=logger, flush=True)
